@@ -10,6 +10,5 @@ numpy>=1.26.0
 opencv-python>=4.10.0
 
 # --- UI 与全局热键（仅 Windows 完整功能）---
-customtkinter>=5.2.2
-pywin32>=306          # 鼠标穿透、DPI 感知（Windows）
+pywin32>=306          # Windows 显示器与窗口坐标
 keyboard>=0.13.5      # 全局热键 F8/F9（Windows，建议管理员运行）

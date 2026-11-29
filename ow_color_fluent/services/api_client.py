@@ -58,30 +58,34 @@ def _elapsed_ms(started: float) -> float:
     return (time.perf_counter() - started) * 1000
 
 
-def capture_region_to_base64(region: dict[str, int]) -> CaptureData:
-    """使用 `mss` 捕获指定区域并转为 PNG Base64（纯内存）。"""
-    started = time.perf_counter()
+def grab_region(region: dict[str, int]) -> np.ndarray:
+    """Read the desktop rectangle in physical pixels, including negative origins."""
     with mss.mss() as sct:
-        shot = sct.grab(region)
-        bgra_frame = np.array(shot, dtype=np.uint8)
+        return np.array(sct.grab(region), dtype=np.uint8)
 
+
+def encode_capture(bgra_frame: np.ndarray) -> CaptureData:
+    """Encode a captured frame as PNG without keeping the curtain hidden."""
     bgr_frame = cv2.cvtColor(bgra_frame, cv2.COLOR_BGRA2BGR)
     ok, encoded = cv2.imencode(".png", bgr_frame)
     if not ok:
         raise RuntimeError("截图编码失败：无法将内存图像编码为 PNG。")
 
     image_base64 = base64.b64encode(encoded.tobytes()).decode("utf-8")
-    logger.info(
-        "capture_region_to_base64: %.1fms region=%sx%s",
-        _elapsed_ms(started),
-        bgr_frame.shape[1],
-        bgr_frame.shape[0],
-    )
     return CaptureData(
         image_base64=image_base64,
         width=bgr_frame.shape[1],
         height=bgr_frame.shape[0],
     )
+
+
+def capture_region_to_base64(region: dict[str, int]) -> CaptureData:
+    """使用 `mss` 捕获指定区域并转为 PNG Base64（纯内存）。"""
+    started = time.perf_counter()
+    capture = encode_capture(grab_region(region))
+    logger.info("capture_region_to_base64: %.1fms region=%sx%s",
+                _elapsed_ms(started), capture.width, capture.height)
+    return capture
 
 
 def decode_base64_image_to_bgr(image_base64: str) -> np.ndarray:

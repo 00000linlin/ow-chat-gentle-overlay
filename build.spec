@@ -2,7 +2,6 @@
 """PyInstaller 打包配置 — 运行 scripts/build.ps1 或 scripts/build.bat。"""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files
 
 block_cipher = None
 ROOT = Path(SPECPATH)
@@ -14,9 +13,8 @@ a = Analysis(
     datas=[
         (str(ROOT / "img" / "icon.ico"), "img"),
         (str(ROOT / "img" / "icon.png"), "img"),
-    ] + collect_data_files("customtkinter"),
+    ],
     hiddenimports=[
-        "customtkinter",
         "PIL",
         "PIL._tkinter_finder",
         "win32gui",

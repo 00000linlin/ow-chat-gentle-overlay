@@ -1,1159 +1,609 @@
-"""Overlay window implementation (CustomTkinter)."""
+"""Desktop chat HUD and its alignment controls."""
 
 from __future__ import annotations
 
 import asyncio
-import ctypes
-import html
+import json
+import logging
 import os
+import queue
+import re
 import sys
+import tkinter as tk
 import tkinter.font as tkfont
 from concurrent.futures import Future
-from typing import Any
+from pathlib import Path
+from typing import Callable
 
-import customtkinter as ctk
+import numpy as np
 
-from ..core.config import (
-    DEEPSEEK_API_KEY,
-    INPLACE_OVERLAY,
-    PREFETCH_ENABLED,
-    PREFETCH_INTERVAL_MS,
-    TransResult,
-)
+from ..core.config import DEEPSEEK_API_KEY, PREFETCH_ENABLED, PREFETCH_INTERVAL_MS
 from ..runtime.async_runtime import AsyncRuntime
-from ..services.api_client import OWColorFluentApiClient, capture_region_to_base64
+from ..services.api_client import OWColorFluentApiClient, encode_capture, grab_region
 from .app_icon import apply_app_icon
-from .win_acrylic import set_acrylic_blur
+from .display_layout import (
+    Display, Rect, aspect_profile, covered_by_displays, default_region, display_at, fit,
+    fit_game_region, hud_scale, relative_region, restore_region,
+)
+
+if sys.platform == "win32":
+    from . import windows_display as native
+else:
+    native = None
 
 try:
-    import keyboard  # type: ignore
-except Exception:  # pragma: no cover
+    import keyboard
+except ImportError:
     keyboard = None
 
-try:
-    import win32gui  # type: ignore
-except Exception:  # pragma: no cover
-    win32gui = None
+LOG = logging.getLogger(__name__)
+CAPTURE_KEY = os.getenv("HOTKEY_CAPTURE", "f8")
+LOCK_KEY = os.getenv("HOTKEY_TOGGLE_LOCK", "f9")
+CAPTURE_DELAY = max(0, int(os.getenv("CAPTURE_HIDE_DELAY_MS", "35")))
+BG, BAR, BUTTON = "#101722", "#1a2534", "#29394c"
+TEXT, MUTED, ACCENT = "#eef3fb", "#b2bfd1", "#ff9c48"
+PREVIEW = "[队伍] Ana: 等大招准备好再集合。\n[比赛] Tracer: 下一回合见。\n[小队] Mercy: 我在左侧高台。"
+CHANNEL_COLOR = {
+    "队伍": "#63d9ff", "团队": "#63d9ff", "隊伍": "#63d9ff", "team": "#63d9ff",
+    "比赛": "#ffb472", "比賽": "#ffb472", "全体": "#ffb472", "match": "#ffb472", "all": "#ffb472",
+    "小队": "#90eac0", "小隊": "#90eac0", "组队": "#90eac0", "group": "#90eac0", "party": "#90eac0",
+    "密语": "#d8acff", "密語": "#d8acff", "whisper": "#d8acff",
+}
+CHANNEL_PREFIX = re.compile(r"^(?:\[([^\]]+)\]|【([^】]+)】)")
 
 
-HOTKEY_CAPTURE: str = os.getenv("HOTKEY_CAPTURE", "f8")
-HOTKEY_TOGGLE_LOCK: str = os.getenv("HOTKEY_TOGGLE_LOCK", "f9")
-
-TRANSPARENT_COLOR = "#000001"
-
-GWL_EXSTYLE = -20
-WS_EX_LAYERED = 0x00080000
-WS_EX_TRANSPARENT = 0x00000020
-SWP_NOMOVE = 0x0002
-SWP_NOSIZE = 0x0001
-SWP_NOZORDER = 0x0004
-SWP_FRAMECHANGED = 0x0020
-
-MIN_HEIGHT = 180
-MIN_WIDTH = int(MIN_HEIGHT * 1.5)
-BASE_REFERENCE_HEIGHT = MIN_HEIGHT
-
-# 字体基准（1080p + 窗口高度 180px 时约为下列 px）
-FONT_BASE_TITLE = 10
-FONT_BASE_MODE = 8
-FONT_BASE_REGION = 8
-FONT_BASE_BODY = 12
-FONT_BASE_BTN = 9
-FONT_SCALE_MIN = 0.68
-FONT_SCALE_MAX = 1.05
-
-# 遮布结果默认常驻；只有 F9 解锁时才显示底层游戏画面。
-GLASS_AUTO_HIDE_MS = 0
-CAPTURE_HIDE_DELAY_MS = max(0, int(os.getenv("CAPTURE_HIDE_DELAY_MS", "35")))
-
-# Fries Cup 视觉样式：https://fries-cup.com/zh
-COLOR_YELLOW = "#F4C320"
-COLOR_BLACK = "#2A2A2A"
-COLOR_BLACK_DEEP = "#191919"
-COLOR_WHITE = "#FFFFFF"
-COLOR_PAPER = "#F7F5EF"
-COLOR_YELLOW_PALE = "#FFF8D9"
-COLOR_MUTED = "#B8B6AF"
-COLOR_CARD_SETUP = COLOR_BLACK
-COLOR_CARD_BORDER = COLOR_YELLOW
-COLOR_TEXTBOX_SETUP = COLOR_BLACK_DEEP
-COLOR_FRAME_PAD = 8
-# F8 译文态毛玻璃失败时的回退底色（深色，保证译文可读）
-COLOR_GLASS_FALLBACK = COLOR_BLACK_DEEP
-# F8 译文态毛玻璃 tint（ABGR）：#191919，约 60% 不透明度。
-GLASS_TINT_ABGR = int(os.getenv("GLASS_TINT_ABGR", "0x99191919"), 16)
-
-
-def _enable_dpi_awareness() -> None:
-    if not sys.platform.startswith("win"):
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-class OverlayWindow(ctk.CTk):
-    """主悬浮窗：半透明定位，锁定后不透明遮盖并改写可见聊天。"""
-
+class OverlayWindow(tk.Tk):
     def __init__(self) -> None:
-        _enable_dpi_awareness()
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("dark-blue")
-
+        if native:
+            native.enable_dpi_awareness()
         super().__init__()
+        self.title("OW Chat · 客观改写")
+        self.configure(bg=BG)
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
 
         self._runtime = AsyncRuntime()
         self._api_client = OWColorFluentApiClient()
-        self._locked = False
-        self._busy = False
-        self._capture_pending = False
+        self._events: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._hotkeys = []
         self._closing = False
-        self._dragging = False
-        self._resizing = False
-        self._drag_offset_x = 0
-        self._drag_offset_y = 0
-        self._resize_start_x = 0
-        self._resize_start_y = 0
-        self._resize_start_w = 0
-        self._resize_start_h = 0
-        self._tag_counter = 0
-        self._resize_handle_size = 16
-        self._font_scale = 1.0
-        self._baseline_font_scale = 1.0
-        self._last_scaled_h = 0
-        self._visual_state = "setup"
-        self._last_frame_signature: str | None = None
-        self._glass_hide_job: str | None = None
-        self._glass_dismiss_bound = False
-        self._acrylic_after_job: str | None = None
-        self._prefetch_job: str | None = None
-        self._prefetch_launch_job: str | None = None
-        self._inplace_labels: list[Any] = []
-        self._inplace_layer: ctk.CTkFrame | None = None
+        self._locked = False
+        self._opacity: float | None = None
+        self._generation = 0
+        self._queued_refresh = False
+        self._capturing = False
+        self._capture_timer: str | None = None
+        self._auto_timer: str | None = None
+        self._future: Future | None = None
+        self._last_signature: str | None = None
+        self._drag: tuple[bool, int, int, Rect] | None = None
+        self._scale_key: tuple[float, int] | None = None
+        self._layout_job: str | None = None
+        self._result = ""
+        self._status = ""
+        self._settings_path = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "OWChatGentleOverlay" / "layout.json"
+        settings = self._load_settings()
+        regions = settings.get("regions")
+        self._regions = regions if isinstance(regions, dict) else {}
+        self._follow_game = bool(native and settings.get("follow_game") is True)
+        game_regions = settings.get("game_regions")
+        self._game_regions = game_regions if isinstance(game_regions, dict) else {}
+        self._legacy_game_region = settings.get("game_region")
+        self._game = None
+        scale = settings.get("text_scale")
+        self._text_scale = scale if type(scale) in (int, float) and 75 <= scale <= 175 else 100
 
-        self.title("OW Chat · 客观改写")
-        self.overrideredirect(True)
-        self.attributes("-topmost", True)
-        self.configure(fg_color=TRANSPARENT_COLOR)
-        self.attributes("-transparentcolor", TRANSPARENT_COLOR)
-        apply_app_icon(self)
-
-        self._min_w = MIN_WIDTH
-        self._min_h = MIN_HEIGHT
-        self._init_font_scale_from_screen()
-
+        self._displays = self._read_displays()
+        self._display = next((d for d in self._displays if d.device == settings.get("display")),
+                             self._displays[0])
+        self._ui_font = tkfont.Font(family="Segoe UI", size=-12, weight="bold")
+        self._title_font = tkfont.Font(family="Segoe UI", size=-16, weight="bold")
+        self._chat_font = tkfont.Font(family="Segoe UI", size=-16)
         self._build_ui()
-        self._connect_events()
+        self.geometry("440x220")
+        self.update_idletasks()
+        self._place(self._saved_region())
+        self._sync_game()
+        apply_app_icon(self)
+        self._apply_mode()
+        self.bind("<Configure>", self._request_layout)
         self._register_hotkeys()
-        self._update_geometry_by_ratio()
-        self._apply_ui_scale()
-        self._apply_lock_mode(False)
-        self._update_region_label()
-        self._set_status("待命", COLOR_YELLOW)
-        self.result_view.delete("1.0", "end")
-        if not DEEPSEEK_API_KEY.strip():
-            self._insert_colored_text(
-                "DEEPSEEK_API_KEY 未配置：请在项目根目录创建 .env",
-                color=COLOR_YELLOW,
-            )
-        else:
-            self._insert_colored_text("F8 识别并改写 · F9 启用不透明遮布", color=COLOR_MUTED)
-
-    def _get_screen_size(self) -> tuple[int, int]:
-        if sys.platform.startswith("win"):
-            try:
-                width = int(ctypes.windll.user32.GetSystemMetrics(0))
-                height = int(ctypes.windll.user32.GetSystemMetrics(1))
-                if width > 0 and height > 0:
-                    return width, height
-            except Exception:
-                pass
-        self.update_idletasks()
-        return int(self.winfo_screenwidth()), int(self.winfo_screenheight())
-
-    def _update_geometry_by_ratio(self) -> None:
-        screen_w, screen_h = self._get_screen_size()
-        height = max(MIN_HEIGHT, int(screen_h / 6))
-        width = max(MIN_WIDTH, int(height * 1.5))
-        x = 20
-        y = screen_h - height - 20
-        self._set_font_scale_from_height(height)
-        self.geometry(f"{width}x{height}+{x}+{y}")
-        self._capture_baseline_font_scale(height)
-        self.update_idletasks()
-
-    def _init_font_scale_from_screen(self) -> None:
-        _, screen_h = self._get_screen_size()
-        height = max(MIN_HEIGHT, int(screen_h / 6))
-        self._capture_baseline_font_scale(height)
-
-    def _set_font_scale_from_height(self, height: int) -> None:
-        ratio = height / BASE_REFERENCE_HEIGHT
-        self._font_scale = max(
-            FONT_SCALE_MIN,
-            min(FONT_SCALE_MAX, ratio),
-        )
-        self._resize_handle_size = max(12, int(height * 0.07))
-        self._last_scaled_h = height
-
-    def _capture_baseline_font_scale(self, height: int) -> None:
-        """记录启动时屏幕比例字号；手动拉大窗口不再放大字体。"""
-        self._set_font_scale_from_height(height)
-        self._baseline_font_scale = self._font_scale
-
-    def _font_size(self, base: int) -> int:
-        return max(8, int(round(base * self._font_scale)))
-
-    def _scaled_px(self, base: int) -> int:
-        return max(1, int(round(base * self._font_scale)))
-
-    def _refresh_font_scale_from_window(self) -> None:
-        height = max(MIN_HEIGHT, int(self.winfo_height()))
-        if abs(height - self._last_scaled_h) < 2:
-            return
-        ratio = height / BASE_REFERENCE_HEIGHT
-        self._font_scale = max(
-            FONT_SCALE_MIN,
-            min(self._baseline_font_scale, ratio),
-        )
-        self._resize_handle_size = max(12, int(height * 0.07))
-        self._last_scaled_h = height
-        self._apply_ui_scale()
-
-    def _scaled_font(self, base_size: int, weight: str = "normal") -> ctk.CTkFont:
-        return ctk.CTkFont(
-            family="Segoe UI",
-            size=self._font_size(base_size),
-            weight=weight,
-        )
-
-    def _textbox_tag_font(self, base_size: int, weight: str = "normal") -> tkfont.Font:
-        """CTkTextbox 内部 tkinter Text 的 tag 仍使用 tkinter.font.Font。"""
-        return tkfont.Font(
-            family="Segoe UI",
-            size=self._font_size(base_size),
-            weight=weight,
-        )
-
-    def _apply_ui_scale(self) -> None:
-        dot_w = self._scaled_px(10)
-        btn_w = self._scaled_px(88)
-        btn_h = self._scaled_px(24)
-        close_sz = self._scaled_px(24)
-
-        self.dot_status.configure(width=dot_w, font=self._scaled_font(FONT_BASE_TITLE))
-        self.title_label.configure(font=self._scaled_font(FONT_BASE_TITLE, "bold"))
-        self.mode_label.configure(font=self._scaled_font(FONT_BASE_MODE))
-        self.capture_btn.configure(
-            width=btn_w,
-            height=btn_h,
-            font=self._scaled_font(FONT_BASE_BTN),
-        )
-        self.lock_btn.configure(
-            width=btn_w,
-            height=btn_h,
-            font=self._scaled_font(FONT_BASE_BTN),
-        )
-        self.close_btn.configure(
-            width=close_sz,
-            height=close_sz,
-            font=self._scaled_font(FONT_BASE_TITLE, "bold"),
-        )
-        self.region_label.configure(font=self._scaled_font(FONT_BASE_REGION))
-        self.result_view.configure(font=self._scaled_font(FONT_BASE_BODY))
-        self.return_settings_btn.configure(
-            width=self._scaled_px(90),
-            height=self._scaled_px(24),
-            font=self._scaled_font(FONT_BASE_BTN),
-        )
-        self.resize_tip.configure(
-            width=self._resize_handle_size,
-            height=self._resize_handle_size,
-            font=self._scaled_font(FONT_BASE_REGION),
-        )
-
-    def _maybe_apply_ui_scale(self) -> None:
-        if self._visual_state == "hidden":
-            return
-        self._refresh_font_scale_from_window()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(300, self._check_display)
+        if native:
+            self.after(150, self._poll_game)
+        self.after(25, self._poll_hotkeys)
 
     def _build_ui(self) -> None:
-        self.card = ctk.CTkFrame(
-            self,
-            fg_color=COLOR_CARD_SETUP,
-            corner_radius=10,
-            border_width=1,
-            border_color=COLOR_CARD_BORDER,
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(3, weight=1)
+        self._accent = tk.Frame(self, bg=ACCENT, height=2)
+        self._accent.grid(row=0, column=0, sticky="ew")
+
+        self._header = tk.Frame(self, bg=BAR)
+        self._header.grid(row=1, column=0, sticky="ew")
+        self._title = tk.Label(self._header, text="聊天改写", font=self._title_font,
+                               bg=BAR, fg=TEXT)
+        self._title.pack(side="left", padx=8, pady=2)
+        self._close = self._button(self._header, "×", self._on_close)
+        self._close.pack(side="right", padx=4, pady=2)
+        self._follow_btn = self._button(self._header, "跟随游戏", self._toggle_follow)
+        self._back = self._button(self._header, "返回设置", self._unlock)
+
+        self._settings = tk.Frame(self, bg=BG)
+        self._settings.grid(row=2, column=0, sticky="ew", padx=6, pady=(4, 0))
+        for index in range(3):
+            self._settings.grid_columnconfigure(index, weight=1, uniform="controls")
+        self._monitor_btn = self._button(self._settings, "显示器", self._next_display)
+        self._monitor_btn.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+        self._button(self._settings, "重置位置", self._reset_region).grid(
+            row=0, column=1, sticky="ew", padx=2, pady=2)
+        self._button(self._settings, "启用遮布", self._toggle_lock, primary=True).grid(
+            row=0, column=2, sticky="ew", padx=2, pady=2)
+        self._button(self._settings, "缩小字幕 −", lambda: self._zoom(-10)).grid(
+            row=1, column=0, sticky="ew", padx=2, pady=2)
+        self._zoom_btn = self._button(self._settings, "100%", lambda: self._zoom(reset=True))
+        self._zoom_btn.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+        self._button(self._settings, "放大字幕 +", lambda: self._zoom(10)).grid(
+            row=1, column=2, sticky="ew", padx=2, pady=2)
+
+        self._chat = tk.Text(
+            self, bg=BG, fg=TEXT, wrap="word", font=self._chat_font, relief="flat",
+            width=1, height=1, borderwidth=0, highlightthickness=0, cursor="arrow",
+            state="disabled", takefocus=False,
         )
-        self.card.pack(fill="both", expand=True, padx=8, pady=8)
-        self.card.grid_columnconfigure(0, weight=1)
-        self.card.grid_rowconfigure(2, weight=1)
+        self._chat.grid(row=3, column=0, sticky="nsew")
+        self._chat.tag_configure("status", foreground=MUTED)
+        for color in set(CHANNEL_COLOR.values()):
+            self._chat.tag_configure(color, foreground=color)
 
-        self.header = ctk.CTkFrame(self.card, fg_color="transparent")
-        self.header.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 0))
-        self.header.grid_columnconfigure(1, weight=1)
+        self._footer = tk.Frame(self, bg=BAR)
+        self._footer.grid(row=4, column=0, sticky="ew")
+        self._info = tk.Label(self._footer, text="", bg=BAR, fg=MUTED, font=self._ui_font, anchor="w")
+        self._info.pack(side="left", fill="x", expand=True, padx=8)
+        self._grip = tk.Label(self._footer, text="◢", bg=BAR, fg=ACCENT, font=self._title_font,
+                              cursor="size_nw_se")
+        self._grip.pack(side="right", padx=6)
+        self._button(self._footer, "改写", self.trigger_capture).pack(side="right")
+        for widget in (self._title, self._header, self._grip):
+            widget.bind("<ButtonPress-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._move_drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
+        for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            self.bind(f"<Alt-{key}>", lambda _event, x=dx, y=dy: self._nudge(x, y))
 
-        self.dot_status = ctk.CTkLabel(
-            self.header,
-            text="●",
-            width=self._scaled_px(10),
-            font=self._scaled_font(FONT_BASE_TITLE),
-            text_color=COLOR_YELLOW,
-        )
-        self.dot_status.grid(row=0, column=0, padx=(0, 4))
-
-        self.title_label = ctk.CTkLabel(
-            self.header,
-            text="OW Chat · 客观改写",
-            font=self._scaled_font(FONT_BASE_TITLE, "bold"),
-            text_color=COLOR_WHITE,
-            anchor="w",
-        )
-        self.title_label.grid(row=0, column=1, sticky="ew")
-
-        self.header_actions = ctk.CTkFrame(self.header, fg_color="transparent")
-        self.header_actions.grid(row=0, column=2, sticky="e")
-
-        self.mode_label = ctk.CTkLabel(
-            self.header_actions,
-            text="编辑模式",
-            font=self._scaled_font(FONT_BASE_MODE),
-            text_color=COLOR_YELLOW,
-        )
-        self.mode_label.pack(side="left", padx=(0, 6))
-
-        self.capture_btn = ctk.CTkButton(
-            self.header_actions,
-            text=f"改写({HOTKEY_CAPTURE.upper()})",
-            width=self._scaled_px(88),
-            height=self._scaled_px(24),
-            font=self._scaled_font(FONT_BASE_BTN),
-            fg_color=COLOR_YELLOW,
-            hover_color="#D9AA00",
-            text_color=COLOR_BLACK,
-            command=self.trigger_capture,
-        )
-        self.capture_btn.pack(side="left", padx=(0, 4))
-
-        self.lock_btn = ctk.CTkButton(
-            self.header_actions,
-            text=f"遮布({HOTKEY_TOGGLE_LOCK.upper()})",
-            width=self._scaled_px(88),
-            height=self._scaled_px(24),
-            font=self._scaled_font(FONT_BASE_BTN),
-            fg_color=COLOR_BLACK_DEEP,
-            hover_color=COLOR_BLACK,
-            border_width=1,
-            border_color=COLOR_YELLOW,
-            text_color=COLOR_WHITE,
-            command=self.toggle_lock_mode,
-        )
-        self.lock_btn.pack(side="left", padx=(0, 4))
-
-        self.close_btn = ctk.CTkButton(
-            self.header_actions,
-            text="×",
-            width=self._scaled_px(24),
-            height=self._scaled_px(24),
-            font=self._scaled_font(FONT_BASE_TITLE, "bold"),
-            fg_color=COLOR_BLACK_DEEP,
-            hover_color=COLOR_YELLOW,
-            border_width=1,
-            border_color=COLOR_YELLOW,
-            text_color=COLOR_WHITE,
-            command=self._on_close,
-        )
-        self.close_btn.pack(side="left")
-
-        self.return_settings_btn = ctk.CTkButton(
-            self.card,
-            text="返回设置",
-            width=self._scaled_px(90),
-            height=self._scaled_px(24),
-            font=self._scaled_font(FONT_BASE_BTN),
-            fg_color=COLOR_YELLOW,
-            hover_color="#D9AA00",
-            text_color=COLOR_BLACK,
-            corner_radius=5,
-            command=self.toggle_lock_mode,
+    def _button(
+        self, parent: tk.Misc, label: str, command: Callable[[], None], primary: bool = False
+    ) -> tk.Button:
+        return tk.Button(
+            parent, text=label, command=command, font=self._ui_font,
+            bg=ACCENT if primary else BUTTON, fg=BG if primary else TEXT,
+            activebackground=ACCENT, activeforeground=BG, relief="flat",
+            borderwidth=0, highlightthickness=0, padx=4, pady=0, cursor="hand2",
         )
 
-        self.region_label = ctk.CTkLabel(
-            self.card,
-            text="",
-            font=self._scaled_font(FONT_BASE_REGION),
-            text_color=COLOR_MUTED,
-            anchor="w",
-        )
-        self.region_label.grid(row=1, column=0, sticky="ew", padx=8, pady=(4, 2))
-
-        self.result_view = ctk.CTkTextbox(
-            self.card,
-            font=self._scaled_font(FONT_BASE_BODY),
-            fg_color=COLOR_TEXTBOX_SETUP,
-            border_color=COLOR_YELLOW,
-            border_width=1,
-            text_color=COLOR_PAPER,
-            wrap="word",
-            activate_scrollbars=True,
-        )
-        self.result_view.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 2))
-
-        # 原位覆盖层：与 result_view 同格，按 bbox 放置译文
-        self._inplace_layer = ctk.CTkFrame(self.card, fg_color="transparent")
-        self._inplace_layer.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 2))
-        self._inplace_layer.lower(self.result_view)
-
-        self.footer = ctk.CTkFrame(self.card, fg_color="transparent", height=self._scaled_px(18))
-        self.footer.grid(row=3, column=0, sticky="ew", padx=4, pady=(0, 2))
-        self.footer.grid_columnconfigure(0, weight=1)
-
-        self.resize_tip = ctk.CTkLabel(
-            self.footer,
-            text="◢",
-            font=self._scaled_font(FONT_BASE_REGION),
-            text_color=COLOR_YELLOW,
-            width=self._resize_handle_size,
-            height=self._resize_handle_size,
-        )
-        self.resize_tip.grid(row=0, column=1, sticky="se", padx=(0, 2))
-
-        drag_widgets = (
-            self.header,
-            self.dot_status,
-            self.title_label,
-            self.mode_label,
-            self.region_label,
-        )
-        for widget in drag_widgets:
-            widget.bind("<Button-1>", self._on_drag_start, add="+")
-            widget.bind("<B1-Motion>", self._on_drag_motion, add="+")
-            widget.bind("<ButtonRelease-1>", self._on_drag_release, add="+")
-
-        self.resize_tip.bind("<Button-1>", self._on_resize_start)
-        self.resize_tip.bind("<B1-Motion>", self._on_resize_motion)
-        self.resize_tip.bind("<ButtonRelease-1>", self._on_resize_release)
-
-    def _connect_events(self) -> None:
-        self.bind("<Configure>", self._on_configure)
-
-    def _register_hotkeys(self) -> None:
-        if keyboard is None:
-            self._append_message("热键库不可用：将仅支持按钮触发。", COLOR_YELLOW)
-            return
+    def _load_settings(self) -> dict:
         try:
-            keyboard.add_hotkey(
-                HOTKEY_CAPTURE,
-                lambda: self.after(0, self.trigger_capture),
-                suppress=False,
-            )
-            keyboard.add_hotkey(
-                HOTKEY_TOGGLE_LOCK,
-                lambda: self.after(0, self.toggle_lock_mode),
-                suppress=False,
-            )
-        except Exception as exc:
-            self._append_message(f"热键注册失败：{exc}", COLOR_YELLOW)
+            value = json.loads(self._settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
 
-    def _get_hwnd(self) -> int:
-        wid = int(self.winfo_id())
-        if win32gui is not None:
-            try:
-                parent = win32gui.GetParent(wid)
-                if parent:
-                    return int(parent)
-            except Exception:
-                pass
-        return wid
-
-    def _refresh_window_style(self, hwnd: int) -> None:
-        if not sys.platform.startswith("win"):
-            return
-        try:
-            ctypes.windll.user32.SetWindowPos(
-                hwnd,
-                0,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            )
-        except Exception:
-            pass
-
-    def _set_click_through(self, enabled: bool) -> None:
-        if not sys.platform.startswith("win"):
-            return
-        try:
-            hwnd = self._get_hwnd()
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            style |= WS_EX_LAYERED
-            if enabled:
-                style |= WS_EX_TRANSPARENT
+    def _save_settings(self, region: Rect | None = None) -> None:
+        if region is not None:
+            if self._game:
+                bounds = self._game.bounds
+                self._game_regions[aspect_profile(bounds)] = relative_region(region, bounds)
             else:
-                style &= ~WS_EX_TRANSPARENT
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-            self._refresh_window_style(hwnd)
-        except Exception:
-            pass
-
-    def _cancel_glass_hide(self) -> None:
-        if self._glass_hide_job:
-            try:
-                self.after_cancel(self._glass_hide_job)
-            except Exception:
-                pass
-            self._glass_hide_job = None
-
-    def _schedule_glass_hide(self) -> None:
-        self._cancel_glass_hide()
-        if self._locked and GLASS_AUTO_HIDE_MS > 0:
-            self._glass_hide_job = self.after(GLASS_AUTO_HIDE_MS, self._hide_glass_panel)
-
-    def _hide_glass_panel(self) -> None:
-        self._glass_hide_job = None
-        if self._locked and self._visual_state == "glass":
-            self._return_to_locked_hidden()
-
-    def _set_root_colorkey(self, enabled: bool) -> None:
-        """启用/关闭 colorkey 穿透底色。"""
-        if enabled:
-            self.configure(fg_color=TRANSPARENT_COLOR)
-            self.attributes("-transparentcolor", TRANSPARENT_COLOR)
-            self._restore_layered_for_colorkey()
-        else:
-            try:
-                self.attributes("-transparentcolor", "")
-            except Exception:
-                pass
-
-    def _restore_layered_for_colorkey(self) -> None:
-        """DWM 毛玻璃会移除分层窗口属性，切回 colorkey 前需恢复。"""
-        if not sys.platform.startswith("win"):
-            return
+                self._regions[self._display.device] = relative_region(region, self._display.bounds)
         try:
-            hwnd = self._get_hwnd()
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            style |= WS_EX_LAYERED
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-            self._refresh_window_style(hwnd)
-        except Exception:
-            pass
+            self._settings_path.parent.mkdir(parents=True, exist_ok=True)
+            data = dict(
+                display=self._display.device, regions=self._regions, text_scale=self._text_scale,
+                follow_game=self._follow_game, game_regions=self._game_regions,
+            )
+            if self._legacy_game_region is not None:
+                data["game_region"] = self._legacy_game_region
+            temporary = self._settings_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data), encoding="utf-8")
+            temporary.replace(self._settings_path)
+        except OSError:
+            LOG.warning("Unable to save overlay layout", exc_info=True)
 
-    def _bind_glass_dismiss_events(self) -> None:
-        if self._glass_dismiss_bound:
+    def _read_displays(self) -> list[Display]:
+        if native:
+            try:
+                displays = native.list_displays()
+                if displays:
+                    return displays
+            except (OSError, native.WindowError):
+                LOG.warning("Unable to enumerate displays", exc_info=True)
+        return [Display("primary", Rect(0, 0, self.winfo_screenwidth(), self.winfo_screenheight()), True)]
+
+    def _region(self) -> Rect:
+        if native:
+            return native.window_region(self)
+        return Rect(self.winfo_rootx(), self.winfo_rooty(), self.winfo_width(), self.winfo_height())
+
+    def _pointer(self) -> tuple[int, int]:
+        if native:
+            return native.cursor_position()
+        return self.winfo_pointerxy()
+
+    def _saved_region(self) -> Rect:
+        return restore_region(self._regions.get(self._display.device), self._display.bounds)
+
+    def _game_region(self, bounds: Rect) -> Rect | None:
+        profile = aspect_profile(bounds)
+        calibration = self._game_regions.get(profile, self._legacy_game_region)
+        return fit_game_region(restore_region(calibration, bounds), bounds, self._displays)
+
+    def _placement_bounds(self) -> Rect:
+        return self._game.bounds if self._game else self._display.bounds
+
+    def _fit_region(self, region: Rect) -> Rect:
+        if self._game:
+            return fit_game_region(region, self._game.bounds, self._displays) or self._region()
+        return fit(region, self._display.bounds)
+
+    def _place(self, region: Rect) -> None:
+        if native:
+            native.place_window(self, region)
+        else:
+            self.geometry(f"{region.width}x{region.height}+{region.x}+{region.y}")
+
+    def _check_display(self) -> None:
+        displays = self._read_displays()
+        if displays != self._displays:
+            self._displays = displays
+            self._display = next((d for d in displays if d.device == self._display.device), displays[0])
+            if native:
+                self._sync_game(force=True)
+            else:
+                self._change_region(self._saved_region(), remember=False)
+        elif not self._capturing:
+            self._size_ui()
+        self.after(750, self._check_display)
+
+    def _toggle_follow(self) -> None:
+        if not native or self._locked or self._drag is not None:
             return
-        for widget in (self, self.card, self.result_view):
-            widget.bind("<Escape>", self._return_to_locked_hidden, add="+")
-            widget.bind("<Button-1>", self._return_to_locked_hidden, add="+")
-            widget.bind("<Button-3>", self._return_to_locked_hidden, add="+")
-        self._glass_dismiss_bound = True
+        self._follow_game = not self._follow_game
+        self._sync_game(force=True)
+        self._save_settings()
 
-    def _unbind_glass_dismiss_events(self) -> None:
-        if not self._glass_dismiss_bound:
+    def _poll_game(self) -> None:
+        if self._follow_game:
+            self._sync_game()
+            self._update_opacity()
+        self.after(150, self._poll_game)
+
+    def _sync_game(self, *, force: bool = False) -> None:
+        if not native or (self._drag is not None and not force):
             return
-        for widget in (self, self.card, self.result_view):
-            for seq in ("<Escape>", "<Button-1>", "<Button-3>"):
-                widget.unbind(seq)
-        self._glass_dismiss_bound = False
+        game = native.find_game_window(self._game) if self._follow_game else None
+        region = self._game_region(game.bounds) if game else None
+        if region is None:
+            game = None
+        if game == self._game and not force:
+            return
+        self._game = game
+        if game and self._legacy_game_region is not None:
+            self._game_regions.setdefault(aspect_profile(game.bounds), self._legacy_game_region)
+            self._legacy_game_region = None
+        self._drag = None
+        self._invalidate_capture()
+        self._place(region or self._saved_region())
+        self._apply_mode()
+        self._schedule_auto()
 
-    def _return_to_locked_hidden(self, _event: Any = None) -> str:
-        """F8 译文态回到 F9 完全透明锁定态。"""
-        if not self._locked or self._visual_state != "glass":
-            return "break"
-        self.result_view.delete("1.0", "end")
-        self._set_visual_state("hidden")
+    def _update_opacity(self) -> None:
+        alpha = 1.0 if self._locked else 0.84
+        if self._capturing:
+            alpha = 0.0
+        elif self._locked and self._follow_game and native:
+            overlay = native.window_handle(self)
+            if not self._game or native.foreground_window() not in (self._game.handle, overlay):
+                alpha = 0.0
+        if alpha != self._opacity:
+            self.attributes("-alpha", alpha)
+            self._opacity = alpha
+
+    def _can_capture(self) -> bool:
+        if not self._follow_game or not native:
+            return True
+        if not self._game or native.foreground_window() != self._game.handle:
+            return False
+        try:
+            region = self._region()
+            return (
+                native.client_region(self._game.handle) == self._game.bounds
+                and region.overlap(self._game.bounds) == region
+                and covered_by_displays(region, self._displays)
+            )
+        except native.WindowError:
+            return False
+
+    def _size_ui(self) -> None:
+        region = self._region()
+        dpi = native.window_dpi(self) if native else 96
+        screen_height = self._game.bounds.height if self._game else self._display.bounds.height
+        scale = round(hud_scale(region, screen_height, dpi), 2)
+        font_px = max(11, round(17 * scale * self._text_scale / 100))
+        if self._scale_key != (scale, font_px):
+            self._scale_key = (scale, font_px)
+            self._ui_font.configure(size=-max(11, round(13 * scale)))
+            self._title_font.configure(size=-max(12, round(16 * scale)))
+            self._chat_font.configure(size=-font_px)
+            self._chat.configure(padx=max(6, round(11 * scale)), pady=max(3, round(7 * scale)),
+                                 spacing3=max(2, round(4 * scale)))
+            self._accent.configure(height=max(2, round(2 * scale)))
+        if not self._locked:
+            index = self._displays.index(self._display) + 1
+            self._monitor_btn.configure(text=f"显示器 {index}/{len(self._displays)}",
+                                        state="disabled" if self._game else "normal")
+            state = "跟随游戏" if not self._follow_game else "已跟随" if self._game else "等待游戏"
+            self._follow_btn.configure(text=state)
+            self._zoom_btn.configure(text=f"字幕 {self._text_scale:g}%")
+            detail = aspect_profile(self._game.bounds) if self._game else f"{dpi / 96:.0%}"
+            self._info.configure(text=f"{region.width}×{region.height}  ·  {detail}")
+
+    def _request_layout(self, event: tk.Event) -> None:
+        if event.widget is self and self._layout_job is None:
+            self._layout_job = self.after_idle(self._resize_ui)
+
+    def _resize_ui(self) -> None:
+        self._layout_job = None
+        if not self._closing and not self._capturing:
+            self._size_ui()
+
+    def _next_display(self) -> None:
+        if self._game or len(self._displays) < 2:
+            return
+        self._display = self._displays[(self._displays.index(self._display) + 1) % len(self._displays)]
+        self._change_region(self._saved_region(), remember=False)
+
+    def _reset_region(self) -> None:
+        self._change_region(default_region(self._placement_bounds()))
+
+    def _nudge(self, dx: int, dy: int) -> str:
+        if not self._locked and not self._capturing and self._drag is None:
+            rect = self._region()
+            self._change_region(Rect(rect.x + dx, rect.y + dy, rect.width, rect.height))
         return "break"
 
-    def _apply_acrylic(self, enabled: bool) -> None:
-        if not sys.platform.startswith("win"):
-            return
-        # 取消上一次挂起的应用：避免 glass->setup 快速切换时，
-        # 旧的 enabled=True 回调晚于 enabled=False 触发，导致毛玻璃残留。
-        if self._acrylic_after_job:
-            try:
-                self.after_cancel(self._acrylic_after_job)
-            except Exception:
-                pass
-            self._acrylic_after_job = None
+    def _change_region(self, region: Rect, *, remember: bool = True) -> None:
+        region = self._fit_region(region)
+        self._invalidate_capture()
+        self._place(region)
+        self._save_settings(region if remember else None)
+        self._apply_mode()
 
-        def _run() -> None:
-            self._acrylic_after_job = None
-            if self._closing:
+    def _zoom(self, step: int = 0, *, reset: bool = False) -> None:
+        self._text_scale = 100 if reset else max(75, min(175, self._text_scale + step))
+        self._size_ui()
+        self._save_settings()
+
+    def _start_drag(self, event: tk.Event) -> None:
+        if not self._locked and not self._capturing:
+            x, y = self._pointer()
+            self._drag = (event.widget is self._grip, x, y, self._region())
+            self._invalidate_capture()
+
+    def _move_drag(self, _event: tk.Event) -> None:
+        if self._drag is None:
+            return
+        resizing, x, y, start = self._drag
+        px, py = self._pointer()
+        if resizing:
+            rect = Rect(start.x, start.y, start.width + px - x, start.height + py - y)
+        else:
+            if not self._game:
+                self._display = display_at(self._displays, px, py)
+            rect = Rect(start.x + px - x, start.y + py - y, start.width, start.height)
+        self._place(self._fit_region(rect))
+
+    def _end_drag(self, _event: tk.Event) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self._save_settings(self._region())
+            self._size_ui()
+            self._render()
+
+    def _apply_mode(self) -> None:
+        self._update_opacity()
+        self._size_ui()
+        self._title.configure(text="聊天改写" if self._locked else "聊天区域设置")
+        if self._locked:
+            self._settings.grid_remove()
+            self._footer.grid_remove()
+            self._close.pack_forget()
+            self._follow_btn.pack_forget()
+            self._back.pack(side="right", padx=4, pady=2)
+        else:
+            self._back.pack_forget()
+            self._close.pack(side="right", padx=4, pady=2)
+            if native:
+                self._follow_btn.pack(side="right", padx=4, pady=2)
+            self._settings.grid()
+            self._footer.grid()
+        self._render()
+
+    def _render(self) -> None:
+        self._chat.configure(state="normal")
+        self._chat.delete("1.0", "end")
+        if self._status:
+            self._chat.insert("end", self._status + "\n", "status")
+        preview = not self._locked and not self._result
+        body = PREVIEW if preview else self._result
+        if preview:
+            self._chat.insert("end", "字幕预览\n", "status")
+        for line in body.splitlines():
+            match = CHANNEL_PREFIX.match(line)
+            channel = (match.group(1) or match.group(2)).strip().casefold() if match else ""
+            color = CHANNEL_COLOR.get(channel)
+            if color:
+                self._chat.insert("end", line[:match.end()] + " ", color)
+                self._chat.insert("end", line[match.end():].lstrip() + "\n")
+            else:
+                self._chat.insert("end", line + "\n")
+        self._chat.configure(state="disabled")
+        self._chat.see("1.0" if preview else "end-1c")
+
+    def _unlock(self) -> None:
+        if self._locked:
+            self._toggle_lock()
+
+    def _toggle_lock(self) -> None:
+        if self._drag is not None:
+            return
+        self._invalidate_capture()
+        self._locked = not self._locked
+        if self._locked and not DEEPSEEK_API_KEY:
+            self._status = "请先配置 DeepSeek API Key"
+        self._apply_mode()
+        self._schedule_auto(delay=100)
+
+    def _register_hotkeys(self) -> None:
+        registered = set()
+        if keyboard:
+            for key, action in ((CAPTURE_KEY, "capture"), (LOCK_KEY, "toggle")):
+                try:
+                    self._hotkeys.append(keyboard.add_hotkey(key, lambda a=action: self._events.put(a)))
+                    registered.add(key)
+                except (OSError, ValueError):
+                    LOG.warning("Could not register %s", key, exc_info=True)
+        for key, action in ((CAPTURE_KEY, "capture"), (LOCK_KEY, "toggle")):
+            if key not in registered and re.fullmatch(r"f(?:[1-9]|1[0-2])", key, re.IGNORECASE):
+                self.bind(f"<{key.upper()}>", lambda _evt, a=action: self._events.put(a))
+
+    def _poll_hotkeys(self) -> None:
+        while not self._events.empty():
+            if self._events.get_nowait() == "toggle":
+                self._toggle_lock()
+            else:
+                self.trigger_capture()
+        self.after(25, self._poll_hotkeys)
+
+    def _invalidate_capture(self) -> None:
+        self._generation += 1
+        self._queued_refresh = False
+        self._last_signature = None
+        self._result = ""
+        self._status = ""
+        if self._capture_timer is not None:
+            self.after_cancel(self._capture_timer)
+            self._capture_timer = None
+        self._capturing = False
+
+    def _schedule_auto(self, delay: int = PREFETCH_INTERVAL_MS) -> None:
+        if self._auto_timer is not None:
+            self.after_cancel(self._auto_timer)
+            self._auto_timer = None
+        if self._locked and PREFETCH_ENABLED and DEEPSEEK_API_KEY and not self._closing:
+            self._auto_timer = self.after(delay, self._auto_capture)
+
+    def _auto_capture(self) -> None:
+        self._auto_timer = None
+        self.trigger_capture(force=False)
+
+    def trigger_capture(self, *, force: bool = True) -> None:
+        if self._drag is not None or self._closing:
+            return
+        if not DEEPSEEK_API_KEY:
+            self._status = "请先配置 DeepSeek API Key"
+            self._render()
+            return
+        if self._capturing or self._future is not None:
+            self._queued_refresh |= force
+            self._schedule_auto()
+            return
+        if not self._can_capture():
+            if force and not self._locked:
+                self._status = "请切到游戏，再按改写快捷键"
+                self._render()
+            self._schedule_auto()
+            return
+        region = self._region().capture_region()
+        self._capturing = True
+        self._update_opacity()
+        self._capture_timer = self.after(CAPTURE_DELAY, self._capture_frame, region, self._generation, force)
+
+    def _capture_frame(self, region: dict[str, int], generation: int, force: bool) -> None:
+        self._capture_timer = None
+        try:
+            if not self._can_capture():
+                self._schedule_auto()
                 return
-            self.update_idletasks()
-            set_acrylic_blur(self._get_hwnd(), enabled, GLASS_TINT_ABGR)
-
-        self._acrylic_after_job = self.after(50, _run)
-
-    def _show_setup_widgets(self) -> None:
-        self.card.grid_rowconfigure(0, weight=0)
-        self.card.grid_rowconfigure(2, weight=1)
-        self.header.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 0))
-        self.region_label.grid(row=1, column=0, sticky="ew", padx=8, pady=(4, 2))
-        self.result_view.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 2))
-        if self._inplace_layer is not None:
-            self._inplace_layer.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 2))
-            self._inplace_layer.lower(self.result_view)
-        if not self._locked:
-            self.footer.grid(row=3, column=0, sticky="ew", padx=4, pady=(0, 2))
-
-    def _hide_setup_widgets(self) -> None:
-        self.header.grid_remove()
-        self.region_label.grid_remove()
-        self.footer.grid_remove()
-
-    def _set_visual_state(self, state: str) -> None:
-        """setup=半透明编辑对齐 | hidden=截图瞬间透明 | glass=不透明聊天遮布。"""
-        self._visual_state = state
-        self._cancel_glass_hide()
-        self._unbind_glass_dismiss_events()
-        self._apply_acrylic(False)
-
-        if state == "hidden":
-            self.return_settings_btn.place_forget()
-            self._set_root_colorkey(True)
-            try:
-                self.attributes("-alpha", 1.0)
-            except Exception:
-                pass
-            self.card.pack_configure(padx=0, pady=0)
-            self.card.configure(
-                fg_color=TRANSPARENT_COLOR,
-                border_width=0,
-                border_color=TRANSPARENT_COLOR,
-            )
-            self.result_view.configure(
-                fg_color=TRANSPARENT_COLOR,
-                border_width=0,
-                border_color=TRANSPARENT_COLOR,
-            )
-            self._hide_setup_widgets()
-            self.result_view.grid_remove()
-            if self._inplace_layer is not None:
-                self._inplace_layer.grid_remove()
-            if self._locked:
-                self._set_click_through(True)
-            else:
-                self._set_click_through(False)
-            return
-
-        if state == "setup":
-            self.return_settings_btn.place_forget()
-            self._set_root_colorkey(True)
-            try:
-                self.attributes("-alpha", 0.72)
-            except Exception:
-                pass
-            self.card.pack_configure(padx=COLOR_FRAME_PAD, pady=COLOR_FRAME_PAD)
-            self.card.configure(
-                fg_color=COLOR_CARD_SETUP,
-                border_width=1,
-                border_color=COLOR_CARD_BORDER,
-            )
-            self.result_view.configure(
-                fg_color=COLOR_TEXTBOX_SETUP,
-                border_width=1,
-                border_color=COLOR_YELLOW,
-            )
-            self._show_list_view()
-            self._show_setup_widgets()
-            self._set_click_through(False)
-            self._refresh_font_scale_from_window()
-            return
-
-        if state == "glass":
-            # 锁定态使用整块不透明面板遮住原聊天，改写结果留在同一区域。
-            self._set_root_colorkey(False)
-            self.configure(fg_color=COLOR_GLASS_FALLBACK)
-            try:
-                self.attributes("-alpha", 1.0)
-            except Exception:
-                pass
-            self.card.pack_configure(padx=0, pady=0)
-            self.card.configure(
-                fg_color=COLOR_GLASS_FALLBACK,
-                border_width=0,
-                border_color=COLOR_GLASS_FALLBACK,
-            )
-            self.result_view.configure(
-                fg_color=COLOR_GLASS_FALLBACK,
-                border_width=0,
-                border_color=COLOR_GLASS_FALLBACK,
-            )
-            self._hide_setup_widgets()
-            self.result_view.grid(row=0, column=0, sticky="nsew", padx=10, pady=(40, 10))
-            if self._inplace_layer is not None:
-                self._inplace_layer.grid_remove()
-            self.return_settings_btn.place(relx=1.0, x=-12, y=8, anchor="ne")
-            self.card.grid_rowconfigure(0, weight=1)
-            self._set_click_through(False)
-            self._refresh_font_scale_from_window()
-
-    def trigger_capture(self) -> None:
-        if self._busy:
-            self._capture_pending = True
-            self._set_status("排队中", COLOR_YELLOW)
-            return
-        region = self._current_capture_region()
-        if region["width"] < 80 or region["height"] < 60:
-            if self._locked:
-                self._set_visual_state("glass")
-            self._append_message("截图区域过小，请扩大窗口。", COLOR_YELLOW)
-            return
-
-        self._busy = True
-        self._capture_pending = False
-        self._set_status("识别中", COLOR_YELLOW)
-
-        if self._locked:
-            self._cancel_prefetch()
-            self._last_frame_signature = None
-            self._set_visual_state("hidden")
-            self.after(
-                CAPTURE_HIDE_DELAY_MS,
-                lambda: self._launch_pipeline(region, restore_after_capture=False),
-            )
-        else:
-            self._set_visual_state("setup")
-            self.withdraw()
-            self.after(
-                CAPTURE_HIDE_DELAY_MS,
-                lambda: self._launch_pipeline(region, restore_after_capture=True),
-            )
-
-    def _restore_after_capture(self) -> None:
-        self.deiconify()
-        self.attributes("-topmost", True)
-        self.lift()
-        if self._locked:
-            self._set_visual_state("glass")
-        else:
-            self._set_visual_state("setup")
-
-    def _show_capture_progress(self, restore_window: bool) -> None:
-        if self._closing:
-            return
-        if restore_window:
-            self._restore_after_capture()
-        elif self._locked:
-            self._set_visual_state("glass")
-        self.result_view.delete("1.0", "end")
-        self._insert_colored_text("正在识别并改写聊天…", color=COLOR_YELLOW, newline=False)
-
-    def _launch_pipeline(
-        self, region: dict[str, int], *, restore_after_capture: bool
-    ) -> None:
-        future = self._runtime.submit(
-            self._pipeline(region, restore_after_capture=restore_after_capture)
-        )
-        future.add_done_callback(self._on_pipeline_future_done)
-
-    def _on_pipeline_future_done(self, future: Future) -> None:
-        try:
-            payload = future.result()
-            self.after(0, self._handle_pipeline_done, payload, "")
-        except Exception as exc:
-            self.after(0, self._handle_pipeline_done, None, str(exc))
-
-    async def _pipeline(
-        self, region: dict[str, int], *, restore_after_capture: bool
-    ) -> dict[str, Any]:
-        capture_data = await asyncio.to_thread(capture_region_to_base64, region)
-        self.after(0, self._show_capture_progress, restore_after_capture)
-        signature = await asyncio.to_thread(
-            self._api_client.chat_text_fingerprint, capture_data
-        )
-        self._last_frame_signature = signature
-        rewritten = await self._api_client.rewrite_chat_image(capture_data)
-        return {"rewrite": rewritten, "signature": signature}
-
-    async def _prefetch_ocr_once(self, region: dict[str, int]) -> dict[str, Any]:
-        capture_data = await asyncio.to_thread(capture_region_to_base64, region)
-        self.after(0, self._restore_mask_after_capture)
-        signature = await asyncio.to_thread(
-            self._api_client.chat_text_fingerprint, capture_data
-        )
-        if signature == self._last_frame_signature:
-            return {"changed": False, "signature": signature}
-
-        self._last_frame_signature = signature
-        rewritten = await self._api_client.rewrite_chat_image(capture_data)
-        return {"changed": True, "signature": signature, "rewrite": rewritten}
-
-    def _schedule_prefetch(self) -> None:
-        self._cancel_prefetch()
-        if not PREFETCH_ENABLED or not self._locked or self._closing:
-            return
-        self._prefetch_job = self.after(PREFETCH_INTERVAL_MS, self._run_prefetch_tick)
-
-    def _cancel_prefetch(self) -> None:
-        if self._prefetch_job is not None:
-            try:
-                self.after_cancel(self._prefetch_job)
-            except Exception:
-                pass
-            self._prefetch_job = None
-        if self._prefetch_launch_job is not None:
-            try:
-                self.after_cancel(self._prefetch_launch_job)
-            except Exception:
-                pass
-            self._prefetch_launch_job = None
-
-    def _run_prefetch_tick(self) -> None:
-        self._prefetch_job = None
-        if not PREFETCH_ENABLED or not self._locked or self._closing or self._busy:
-            self._schedule_prefetch()
-            return
-        region = self._current_capture_region()
-        self._set_visual_state("hidden")
-        self._prefetch_launch_job = self.after(
-            CAPTURE_HIDE_DELAY_MS, lambda: self._launch_prefetch(region)
-        )
-
-    def _launch_prefetch(self, region: dict[str, int]) -> None:
-        self._prefetch_launch_job = None
-        if self._closing:
-            return
-        if not self._locked:
-            self._set_visual_state("setup")
-            return
-        if self._busy:
-            self._set_visual_state("glass")
-            self._schedule_prefetch()
-            return
-        self._busy = True
-        future = self._runtime.submit(self._prefetch_ocr_once(region))
-
-        def _done(fut: Future) -> None:
-            try:
-                payload = fut.result()
-                error = ""
-            except Exception as exc:
-                payload = None
-                error = str(exc)
-            if not self._closing:
-                self.after(0, self._handle_prefetch_done, payload, error)
-
-        future.add_done_callback(_done)
-
-    def _restore_mask_after_capture(self) -> None:
-        if not self._closing and self._locked:
-            self._set_visual_state("glass")
-
-    def _handle_prefetch_done(self, payload: object, error: str) -> None:
-        self._busy = False
-        if not self._locked or self._closing:
-            return
-        self._set_visual_state("glass")
-        if error:
-            self._show_rewrite_message("改写暂不可用，原聊天仍已遮盖。请检查 .env 和网络；更改配置后重启，再按 F8 重试。")
-            self._set_status("改写失败", COLOR_YELLOW)
-        elif isinstance(payload, dict) and payload.get("changed"):
-            rewritten = str(payload.get("rewrite", "")).strip()
-            if rewritten:
-                self.update_rewrite_output(rewritten)
-                self._set_status("聊天已改写", COLOR_YELLOW)
-            else:
-                self._show_rewrite_message("当前区域没有可显示的玩家聊天。")
-                self._set_status("遮布已启用", COLOR_YELLOW)
-        else:
-            self._set_status("遮布已启用 · 等待新聊天", COLOR_YELLOW)
-        self._schedule_prefetch()
-        self._run_pending_capture_if_needed()
-
-    def _clear_inplace_labels(self) -> None:
-        for label in self._inplace_labels:
-            try:
-                label.destroy()
-            except Exception:
-                pass
-        self._inplace_labels.clear()
-
-    def _show_list_view(self) -> None:
-        self._clear_inplace_labels()
-        if self._inplace_layer is not None:
-            self._inplace_layer.grid_remove()
-        self.result_view.grid()
-
-    def _render_inplace_overlay(self, results: list[TransResult]) -> bool:
-        """按 bbox 原位覆盖；成功返回 True，否则回退列表渲染。"""
-        if not INPLACE_OVERLAY or self._inplace_layer is None:
-            return False
-        placed = [item for item in results if item.bbox is not None and item.translated.strip()]
-        if not placed:
-            return False
-
-        self.result_view.grid_remove()
-        self._inplace_layer.grid()
-        self._clear_inplace_labels()
-        self.update_idletasks()
-        layer_w = max(1, int(self._inplace_layer.winfo_width()))
-        layer_h = max(1, int(self._inplace_layer.winfo_height()))
-
-        for item in placed:
-            assert item.bbox is not None
-            x0, y0, x1, y1 = item.bbox
-            px = int(x0 * layer_w)
-            py = int(y0 * layer_h)
-            pw = max(self._scaled_px(48), int((x1 - x0) * layer_w))
-            ph = max(self._scaled_px(16), int((y1 - y0) * layer_h))
-            color = item.color_tag.hex_color if item.color_tag else "#E2E8F0"
-            text = html.unescape(item.translated.strip())
-            # 半透明底条盖住原文位置，配合窗口毛玻璃形成“模糊原语 + 中文覆盖”
-            label = ctk.CTkLabel(
-                self._inplace_layer,
-                text=text,
-                font=self._scaled_font(FONT_BASE_BODY, "bold"),
-                text_color=color,
-                fg_color="#101826",
-                corner_radius=4,
-                anchor="w",
-                justify="left",
-            )
-            label.place(x=px, y=py, width=pw, height=ph)
-            self._inplace_labels.append(label)
-        return True
-
-    def _handle_pipeline_done(self, payload: object, error: str) -> None:
-        self._busy = False
-        if self._locked:
-            self._set_visual_state("glass")
-        elif error or not isinstance(payload, dict):
-            self._set_visual_state("setup")
-
-        if error:
-            self._set_status("改写失败", COLOR_YELLOW)
-            if self._locked:
-                self._show_rewrite_message("改写失败，原聊天仍已遮盖。请检查 .env 和网络；更改配置后重启，再按 F8 重试。")
-            else:
-                self._append_message(f"改写失败：{error}", COLOR_YELLOW)
-            if self._locked:
-                self._schedule_prefetch()
-            self._run_pending_capture_if_needed()
-            return
-        if not isinstance(payload, dict):
-            self._set_status("改写失败", COLOR_YELLOW)
-            if self._locked:
-                self._show_rewrite_message("改写失败，原聊天仍已遮盖。请按 F8 重试。")
-                self._schedule_prefetch()
-            else:
-                self._append_message("改写失败：返回结果异常。", COLOR_YELLOW)
-            self._run_pending_capture_if_needed()
-            return
-
-        rewritten = str(payload.get("rewrite", "")).strip()
-        if rewritten:
-            self.update_rewrite_output(rewritten)
-            self._set_status("聊天已改写", COLOR_YELLOW)
-        else:
-            self._set_status("没有可显示的聊天", COLOR_YELLOW)
-            self._show_rewrite_message("当前区域没有可显示的玩家聊天。")
-
-        if self._locked:
-            self._schedule_prefetch()
-        else:
-            self._set_visual_state("setup")
-
-        self._run_pending_capture_if_needed()
-
-    def _run_pending_capture_if_needed(self) -> None:
-        if self._capture_pending and not self._closing:
-            self._capture_pending = False
-            self.after(40, self.trigger_capture)
-
-    def _insert_colored_text(
-        self,
-        text: str,
-        color: str = COLOR_PAPER,
-        bold: bool = False,
-        newline: bool = True,
-    ) -> None:
-        self._tag_counter += 1
-        tag_name = f"color_tag_{self._tag_counter}"
-        weight = "bold" if bold else "normal"
-        font = self._textbox_tag_font(FONT_BASE_BODY, weight)
-        self.result_view.tag_config(tag_name, foreground=color)
-        try:
-            self.result_view._textbox.tag_config(tag_name, foreground=color, font=font)
+            # Restore the curtain before image fingerprinting, encoding or networking.
+            frame = grab_region(region)
+            if not self._can_capture():
+                self._schedule_auto()
+                return
         except Exception:
-            pass
-        content = text + ("\n" if newline else "")
-        self.result_view.insert("end", content, tag_name)
-        self.result_view.see("end")
-
-    def _show_rewrite_message(self, text: str) -> None:
-        self._show_list_view()
-        self.result_view.delete("1.0", "end")
-        self._insert_colored_text(text, color=COLOR_PAPER)
-
-    def update_rewrite_output(self, rewritten: str) -> None:
-        """用整块改写结果覆盖聊天区域，不回退显示 OCR 原文。"""
-        self._show_list_view()
-        self.result_view.delete("1.0", "end")
-        for line in rewritten.splitlines():
-            if line.strip():
-                self._insert_colored_text(line, color=COLOR_PAPER, bold=True)
-
-    def update_translation_list(self, results: list[TransResult]) -> None:
-        if self._render_inplace_overlay(results):
+            LOG.warning("Unable to capture chat area", exc_info=True)
+            self._status = "截取聊天区域失败"
+            self._render()
+            self._schedule_auto()
             return
-        self._show_list_view()
-        self.result_view.delete("1.0", "end")
-        for item in results:
-            color = COLOR_PAPER
-            label = "Unknown"
-            if item.color_tag is not None:
-                color = item.color_tag.hex_color
-                label = item.color_tag.label
-            text = html.unescape(item.translated.strip() or "(空)")
-            self._insert_colored_text(f"[{label}] ", color=color, bold=True, newline=False)
-            self._insert_colored_text(text, color=color, bold=False, newline=True)
+        finally:
+            self._capturing = False
+            self._update_opacity()
+        self._future = self._runtime.submit(self._rewrite(frame, force, self._last_signature))
+        self.after(40, self._poll_rewrite, generation)
 
-    def _render_ocr_fallback(self, ocr_results: list[Any]) -> None:
-        self._show_list_view()
-        self.result_view.delete("1.0", "end")
-        if not ocr_results:
-            self._insert_colored_text("无可用 OCR 结果。")
+    async def _rewrite(
+        self, frame: np.ndarray, force: bool, previous: str | None
+    ) -> tuple[str, str | None]:
+        capture = await asyncio.to_thread(encode_capture, frame)
+        signature = await asyncio.to_thread(self._api_client.chat_text_fingerprint, capture)
+        if not force and previous == signature:
+            return signature, None
+        return signature, await self._api_client.rewrite_chat_image(capture)
+
+    def _poll_rewrite(self, generation: int) -> None:
+        if self._future is None or self._closing:
             return
-
-        messages: list[str] = []
-        for item in ocr_results:
-            msg = getattr(item, "error_msg", None) or "无文本输出"
-            messages.append(str(msg))
-
-        unique = list(dict.fromkeys(messages))
-        if len(unique) == 1:
-            self._insert_colored_text(unique[0], color=COLOR_YELLOW)
-            if "GLM_API_KEY" in unique[0]:
-                self._insert_colored_text(
-                    "编辑 local_api_keys.py 后重启程序。",
-                    color=COLOR_MUTED,
-                )
+        if not self._future.done():
+            self.after(40, self._poll_rewrite, generation)
             return
-
-        for item in ocr_results:
-            label = getattr(getattr(item, "color_tag", None), "label", "Unknown")
-            msg = getattr(item, "error_msg", None) or "无文本输出"
-            self._insert_colored_text(f"[{label}] {msg}", newline=True)
-
-    def toggle_lock_mode(self) -> None:
-        self._apply_lock_mode(not self._locked)
-
-    def _apply_lock_mode(self, locked: bool) -> None:
-        self._locked = locked
-        if locked:
-            self.mode_label.configure(text="不透明遮布已启用")
-            self.lock_btn.configure(text=f"解锁({HOTKEY_TOGGLE_LOCK.upper()})")
-            self._set_visual_state("glass")
-            self._show_rewrite_message("遮布已启用 · 正在等待聊天改写")
-            self._schedule_prefetch()
+        future, self._future = self._future, None
+        try:
+            signature, rewritten = future.result()
+        except Exception:
+            LOG.warning("Unable to rewrite chat", exc_info=True)
+            if generation == self._generation:
+                self._status = "改写暂不可用 · F8 重试"
+                self._render()
         else:
-            self.mode_label.configure(text="编辑模式")
-            self.lock_btn.configure(text=f"遮布({HOTKEY_TOGGLE_LOCK.upper()})")
-            self._cancel_prefetch()
-            self._show_list_view()
-            self._set_visual_state("setup")
-        self._update_region_label()
-
-    def _on_drag_start(self, event: Any) -> None:
-        if self._locked:
-            return
-        self._dragging = True
-        self._drag_offset_x = event.x_root - self.winfo_x()
-        self._drag_offset_y = event.y_root - self.winfo_y()
-
-    def _on_drag_motion(self, event: Any) -> None:
-        if self._locked or not self._dragging:
-            return
-        x = event.x_root - self._drag_offset_x
-        y = event.y_root - self._drag_offset_y
-        self.geometry(f"+{x}+{y}")
-
-    def _on_drag_release(self, _event: Any) -> None:
-        self._dragging = False
-
-    def _on_resize_start(self, event: Any) -> None:
-        if self._locked:
-            return
-        self._resizing = True
-        self._resize_start_x = event.x_root
-        self._resize_start_y = event.y_root
-        self._resize_start_w = self.winfo_width()
-        self._resize_start_h = self.winfo_height()
-
-    def _on_resize_motion(self, event: Any) -> None:
-        if self._locked or not self._resizing:
-            return
-        delta_x = event.x_root - self._resize_start_x
-        delta_y = event.y_root - self._resize_start_y
-        new_w = max(self._min_w, self._resize_start_w + delta_x)
-        new_h = max(self._min_h, self._resize_start_h + delta_y)
-        self.geometry(f"{new_w}x{new_h}")
-        self._maybe_apply_ui_scale()
-
-    def _on_resize_release(self, _event: Any) -> None:
-        self._resizing = False
-        self._maybe_apply_ui_scale()
-
-    def _on_configure(self, event: Any) -> None:
-        if event.widget is self:
-            self._maybe_apply_ui_scale()
-        self._update_region_label()
-
-    def _current_capture_region(self) -> dict[str, int]:
-        self.update_idletasks()
-        return {
-            "left": max(0, int(self.winfo_rootx())),
-            "top": max(0, int(self.winfo_rooty())),
-            "width": max(1, int(self.winfo_width())),
-            "height": max(1, int(self.winfo_height())),
-        }
-
-    def _set_status(self, text: str, color: str) -> None:
-        self.dot_status.configure(text_color=color)
-        if self._locked:
-            self.mode_label.configure(text=f"不透明遮布 · {text}", text_color=color)
+            if generation == self._generation:
+                self._last_signature = signature
+                if rewritten is not None:
+                    self._result = rewritten
+                self._status = "" if self._locked or self._result else "没有可显示的聊天"
+                self._render()
+        if self._queued_refresh:
+            self._queued_refresh = False
+            self.trigger_capture()
         else:
-            self.mode_label.configure(text=f"编辑模式 · {text}", text_color=color)
-
-    def _append_message(self, text: str, color: str = COLOR_PAPER) -> None:
-        safe = html.unescape(text)
-        self._insert_colored_text(safe, color=color)
-
-    def _update_region_label(self) -> None:
-        if self._visual_state != "setup":
-            return
-        region = self._current_capture_region()
-        lock_text = "不透明遮布" if self._locked else "可拖拽/可缩放 · 半透明预览"
-        self.region_label.configure(
-            text=(
-                f"区域: x={region['left']} y={region['top']} "
-                f"w={region['width']} h={region['height']} | {lock_text}"
-            )
-        )
+            self._schedule_auto()
 
     def _on_close(self) -> None:
         self._closing = True
-        self._capture_pending = False
-        self._cancel_prefetch()
-        self._cancel_glass_hide()
-        self._clear_inplace_labels()
+        self._invalidate_capture()
+        self._schedule_auto()
+        if keyboard:
+            for hotkey in self._hotkeys:
+                try:
+                    keyboard.remove_hotkey(hotkey)
+                except (KeyError, ValueError):
+                    LOG.debug("Hotkey was already released")
+        if self._future is not None:
+            self._future.cancel()
         try:
-            if keyboard is not None:
-                keyboard.unhook_all_hotkeys()
+            self._runtime.submit(self._api_client.aclose()).result(timeout=1)
         except Exception:
-            pass
-        try:
-            future = self._runtime.submit(self._api_client.aclose())
-            future.result(timeout=1.0)
-        except Exception:
-            pass
-        self._runtime.stop()
-        self.destroy()
+            LOG.debug("Unable to close API client cleanly", exc_info=True)
+        finally:
+            self._runtime.stop()
+            self.destroy()
